@@ -19,7 +19,6 @@
       </div>
       <p class="err" id="aerr" role="alert"></p>
       <button class="btn" type="submit">Sign in</button>
-      <p class="soft" style="margin:1rem 0 0;font-size:.88rem">Demo login for the course project: <b>admin</b> / <b>admin123</b></p>
     </form>
   </section>
 
@@ -74,9 +73,10 @@
 </dialog>
 
 <div id="site-footer"></div>
+<script src="js/firebase-config.js"></script>
 <script src="js/app.js"></script>
 <script>
-(function () {
+LF.ready.then(function () {
   var $ = function (id) { return document.getElementById(id); };
   var editing = null;
 
@@ -108,6 +108,7 @@
 
   $('aq').addEventListener('input', render);
   $('af').addEventListener('change', render);
+  $('reset').hidden = LF.mode() === 'cloud';
   $('reset').onclick = function () {
     if (confirm('Reset all reports and claims back to the sample data? Student accounts are kept.')) { LF.resetDemo(); render(); LF.toast('Demo data restored'); }
   };
@@ -206,8 +207,8 @@
     $('dlg').close(); LF.toast('Report updated'); render();
   });
 
-  document.addEventListener('DOMContentLoaded', gate);
-})();
+  gate();
+});
 </script>
 </body>
 </html>
