@@ -39,6 +39,33 @@
     catch (e) { return false; }
   }
 
+  /* ---------- data store ----------
+     All pages read from this in-memory copy. Writes go to either the browser
+     (local mode) or Firebase Firestore (cloud mode) depending on firebase-config.js */
+  var MODE = 'local', db = null;
+  var store = { items: [], claims: [], users: [], settings: { requireApproval: false } };
+  function clone(x) { return JSON.parse(JSON.stringify(x)); }
+  function cloudErr(e) { console.error('Cloud database error:', e); }
+
+  function persist(name, oldList, newList) {
+    if (MODE === 'cloud') {
+      var oldMap = {}, newIds = {};
+      oldList.forEach(function (o) { oldMap[o.id] = JSON.stringify(o); });
+      newList.forEach(function (n) {
+        newIds[n.id] = 1;
+        if (oldMap[n.id] !== JSON.stringify(n)) db.collection(name).doc(n.id).set(n).catch(cloudErr);
+      });
+      oldList.forEach(function (o) { if (!newIds[o.id]) db.collection(name).doc(o.id).delete().catch(cloudErr); });
+      return true;
+    }
+    return write(KEY[name], newList);
+  }
+  function saveList(name, list) {
+    var old = store[name]; store[name] = list;
+    if (!persist(name, old, list)) { store[name] = old; return false; }
+    return true;
+  }
+
   function esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
       return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
@@ -119,12 +146,16 @@
   }
 
   /* ---------- settings ---------- */
-  function settings() { return read(KEY.settings, { requireApproval: false }); }
-  function saveSettings(s) { return write(KEY.settings, s); }
+  function settings() { return clone(store.settings); }
+  function saveSettings(s) {
+    store.settings = s;
+    if (MODE === 'cloud') { db.collection('settings').doc('main').set(s).catch(cloudErr); return true; }
+    return write(KEY.settings, s);
+  }
 
   /* ---------- items ---------- */
-  function items() { return read(KEY.items, []); }
-  function saveItems(list) { return write(KEY.items, list); }
+  function items() { return clone(store.items); }
+  function saveItems(list) { return saveList('items', list); }
   function publicItems() { return items().filter(function (i) { return i.approved; }); }
   function getItem(id) { return items().filter(function (i) { return i.id === id; })[0]; }
   function addItem(data) {
@@ -145,26 +176,26 @@
   }
   function removeItem(id) {
     saveItems(items().filter(function (i) { return i.id !== id; }));
-    write(KEY.claims, claims().filter(function (c) { return c.itemId !== id; }));
+    saveList('claims', claims().filter(function (c) { return c.itemId !== id; }));
   }
 
   /* ---------- claims (messages to the administrator) ---------- */
-  function claims() { return read(KEY.claims, []); }
+  function claims() { return clone(store.claims); }
   function addClaim(data) {
     var list = claims();
     var c = Object.assign({ id: uid('cl'), handled: false, created: Date.now() }, data);
     list.unshift(c);
-    write(KEY.claims, list);
+    saveList('claims', list);
     return c;
   }
   function updateClaim(id, patch) {
     var list = claims();
     list.forEach(function (c) { if (c.id === id) Object.assign(c, patch); });
-    write(KEY.claims, list);
+    saveList('claims', list);
   }
 
   /* ---------- accounts ---------- */
-  function users() { return read(KEY.users, []); }
+  function users() { return clone(store.users); }
   function currentUser() { return read(KEY.session, null); }
   function signUp(name, email, password) {
     email = email.trim().toLowerCase();
@@ -173,7 +204,7 @@
     }
     return hash(password).then(function (h) {
       var u = { id: uid('u'), name: name.trim(), email: email, pw: h };
-      var list = users(); list.push(u); write(KEY.users, list);
+      var list = users(); list.push(u); saveList('users', list);
       write(KEY.session, { id: u.id, name: u.name, email: u.email });
       return u;
     });
@@ -290,11 +321,68 @@
       footer.innerHTML =
         '<div class="wrap foot"><div><strong>Campus Lost &amp; Found</strong><br>' +
         'ICT Semester Project · Section A · Submitted to Abdul Wahab</div>' +
-        '<div class="soft">Built by Ahmed Jamal &amp; Yahya Sarwar<br>Prototype: reports are saved in this browser.</div></div>';
+        '<div class="soft">Built by Ahmed Jamal &amp; Yahya Sarwar<br>' +
+        (MODE === 'cloud' ? 'Data is stored in an online database (Firebase).' : 'Prototype: reports are saved in this browser.') + '</div></div>';
     }
   }
 
+  /* ---------- start-up: pick cloud or local storage ---------- */
+  function loadLocal() {
+    MODE = 'local';
+    seed();
+    store.items = read(KEY.items, []);
+    store.claims = read(KEY.claims, []);
+    store.users = read(KEY.users, []);
+    store.settings = read(KEY.settings, { requireApproval: false });
+  }
+  function loadScript(src) {
+    return new Promise(function (ok, fail) {
+      var t = document.createElement('script');
+      t.src = src; t.onload = ok; t.onerror = function () { fail(new Error('Could not load ' + src)); };
+      document.head.appendChild(t);
+    });
+  }
+  var FB = 'https://www.gstatic.com/firebasejs/10.12.2/';
+  var ready = new Promise(function (resolve) {
+    var cfg = window.LF_FIREBASE;
+    if (!(cfg && cfg.apiKey && cfg.projectId)) { loadLocal(); return resolve(); }
+    var done = false;
+    var timer = setTimeout(function () {
+      if (done) return; done = true;
+      console.error('Firebase did not answer in 8 seconds, using browser storage instead.');
+      loadLocal(); resolve();
+    }, 8000);
+    var libs = (window.firebase && firebase.firestore) ? Promise.resolve()
+      : loadScript(FB + 'firebase-app-compat.js').then(function () { return loadScript(FB + 'firebase-firestore-compat.js'); });
+    libs.then(function () {
+      firebase.initializeApp(cfg);
+      db = firebase.firestore();
+      return Promise.all([
+        db.collection('items').get(), db.collection('claims').get(),
+        db.collection('users').get(), db.collection('settings').doc('main').get()
+      ]);
+    }).then(function (r) {
+      if (done) return; done = true; clearTimeout(timer);
+      MODE = 'cloud';
+      var data = function (snap) { return snap.docs.map(function (d) { return d.data(); }); };
+      store.items = data(r[0]).sort(function (a, b) { return b.created - a.created; });
+      store.claims = data(r[1]).sort(function (a, b) { return b.created - a.created; });
+      store.users = data(r[2]);
+      store.settings = r[3].exists ? r[3].data() : { requireApproval: false };
+      resolve();
+    }).catch(function (e) {
+      if (done) return; done = true; clearTimeout(timer);
+      console.error('Firebase failed, using browser storage instead:', e);
+      loadLocal(); resolve();
+    });
+  });
+  var domReady = new Promise(function (res) {
+    if (document.readyState !== 'loading') res(); else document.addEventListener('DOMContentLoaded', res);
+  });
+  Promise.all([ready, domReady]).then(mountChrome);
+
   window.LF = {
+    ready: ready, mode: function () { return MODE; },
     CATEGORIES: CATEGORIES, PLACES: PLACES, esc: esc, today: today, prettyDate: prettyDate, ago: ago,
     seed: seed, settings: settings, saveSettings: saveSettings,
     items: items, publicItems: publicItems, getItem: getItem, addItem: addItem, updateItem: updateItem, removeItem: removeItem,
@@ -303,9 +391,10 @@
     adminSignIn: adminSignIn, isAdmin: isAdmin, adminSignOut: adminSignOut,
     cat: cat, statusLabel: statusLabel, badge: badge, card: card, toast: toast,
     shrinkImage: shrinkImage, mountChrome: mountChrome,
-    resetDemo: function () { Object.keys(KEY).forEach(function (k) { if (k !== 'users' && k !== 'session') try { localStorage.removeItem(KEY[k]); } catch (e) {} }); seed(); }
+    resetDemo: function () {
+      if (MODE === 'cloud') return;
+      Object.keys(KEY).forEach(function (k) { if (k !== 'users' && k !== 'session') try { localStorage.removeItem(KEY[k]); } catch (e) {} });
+      loadLocal();
+    }
   };
-
-  seed();
-  document.addEventListener('DOMContentLoaded', mountChrome);
 })();
